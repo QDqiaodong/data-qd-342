@@ -1,6 +1,7 @@
 """User-space source-specific multicast forwarding to loopback receivers."""
 import ipaddress
 import socket
+import struct
 from dataclasses import dataclass
 
 MAX_GROUPS = 32
@@ -9,6 +10,19 @@ MAX_SOURCES_PER_FILTER = 8
 MAX_SOURCES_PER_SLOT = 128
 SLOT_COUNT = 2
 DEDUP_WINDOW = 64
+
+# Large loopback record delivery.
+RECORD_MIN_BODY = 1025
+RECORD_MAX_BODY = 32768
+RECORD_CHUNK_SIZE = 1024
+RECORD_MAX_ENDPOINTS = 8
+RECORD_MAX_OPEN = 32
+RECORD_MAX_ID = (1 << 64) - 1
+RECORD_MAGIC = b'MCR1'
+_RECORD_HEADER = struct.Struct('!4sQBB')
+RECORD_HEADER_SIZE = _RECORD_HEADER.size
+# Header (14 bytes) plus a full chunk stays well under the 1088-byte cap.
+RECORD_MAX_DATAGRAM = RECORD_HEADER_SIZE + RECORD_CHUNK_SIZE
 
 
 @dataclass(frozen=True)
@@ -75,6 +89,103 @@ def _allowed(mode, sources, source):
     return (source in sources) if mode == 'include' else (source not in sources)
 
 
+def _record_chunks(body):
+    return (len(body) + RECORD_CHUNK_SIZE - 1) // RECORD_CHUNK_SIZE
+
+
+def _record_budget(body):
+    # One datagram per first-round chunk plus a single repair allowance.
+    return _record_chunks(body) + 1
+
+
+def _record_frame(record_id, index, total, chunk):
+    return _RECORD_HEADER.pack(RECORD_MAGIC, record_id, index, total) + chunk
+
+
+def _parse_record_frame(datagram):
+    """Return (record_id, index, total, chunk) or None for a legacy packet."""
+    if not isinstance(datagram, (bytes, bytearray)) or \
+            len(datagram) < _RECORD_HEADER.size or \
+            datagram[:4] != RECORD_MAGIC:
+        return None
+    _magic, record_id, index, total = _RECORD_HEADER.unpack(
+        bytes(datagram[:_RECORD_HEADER.size]))
+    if total == 0 or index >= total:
+        return None
+    return record_id, index, total, bytes(datagram[_RECORD_HEADER.size:])
+
+
+class RecordReceiver:
+    """Reassembles one relay's loopback record datagrams for one endpoint.
+
+    Only the current record is retained: a datagram carrying a new record id
+    replaces whatever was buffered before it. Legacy ``forward`` datagrams do
+    not carry the record magic and pass through untouched.
+    """
+
+    def __init__(self, endpoint):
+        self.endpoint = endpoint
+        self._record_id = None
+        self._total = 0
+        self._chunks = {}
+        self._ready = False
+
+    def feed(self, datagram):
+        """Hand the receiver one datagram read from the real loopback socket."""
+        parsed = _parse_record_frame(datagram)
+        if parsed is None:
+            return
+        record_id, index, total, chunk = parsed
+        if record_id != self._record_id or total != self._total:
+            self._record_id = record_id
+            self._total = total
+            self._chunks = {}
+            self._ready = False
+        if not self._ready:
+            self._chunks[index] = chunk
+            if len(self._chunks) == self._total:
+                self._ready = True
+
+    def take(self, record_id):
+        """Return the original body bytes once, otherwise ``None``."""
+        if record_id != self._record_id or not self._ready \
+                or len(self._chunks) != self._total:
+            return None
+        body = b''.join(self._chunks[i] for i in range(self._total))
+        # Only the current record is retained; its completion state survives
+        # so the following feedback() still reports a complete body, while a
+        # second take() returns None.
+        self._chunks = {}
+        return body
+
+    def feedback(self, record_id):
+        """``()`` when complete, missing chunk indexes, or ``None`` if unknown."""
+        if record_id != self._record_id:
+            return None
+        if self._ready:
+            return ()
+        return tuple(i for i in range(self._total) if i not in self._chunks)
+
+
+class _RecordDelivery:
+    """Per-destination state of one accepted record."""
+
+    def __init__(self, total, budget):
+        self.total = total
+        self.attempts_left = budget
+        self.confirmed = False
+        self.cancelled = False
+        self.repair_done = False
+
+
+class _Record:
+    def __init__(self, body):
+        self.body = body
+        self.total = _record_chunks(body)
+        self.budget = _record_budget(body)
+        self.deliveries = {}
+
+
 class _GroupState:
     """Per-group bookkeeping for the managed upstream adapter."""
 
@@ -116,12 +227,20 @@ class _GroupState:
 
 
 class MulticastRelay:
-    def __init__(self, upstream=None):
+    def __init__(self, upstream=None, record_send=None):
         self._routes = {}
         self._managed = upstream is not None
         self._upstream = upstream
         self._groups = {}
         self._sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        # Injectable sink called as record_send(endpoint, datagram); the
+        # default sends through the real loopback UDP socket.
+        self._record_send = record_send
+        # record id -> _Record
+        self._records = {}
+        self._largest_record_id = 0
+        # endpoint -> record id it currently owes an acknowledgement for.
+        self._endpoint_holds = {}
 
     def __enter__(self):
         return self
@@ -312,13 +431,7 @@ class MulticastRelay:
             raise ValueError('expected a UDP payload of at most 65507 bytes')
         if self._sender.fileno() < 0:
             raise ValueError('relay is closed')
-        if not self._managed:
-            memberships = self._routes.get(group, {})
-        else:
-            state = self._groups.get(group)
-            if state is None:
-                return ()
-            memberships = state.live_memberships()
+        memberships = self._live_memberships(group)
         deliveries = []
         for receiver, (mode, sources) in sorted(memberships.items()):
             if _allowed(mode, sources, source):
@@ -366,3 +479,133 @@ class MulticastRelay:
         except OSError as exc:
             return Delivery(receiver, str(exc))
         return Delivery(receiver)
+
+    # ------------------------------------------------------------------
+    # Large loopback record delivery
+    # ------------------------------------------------------------------
+    def _live_memberships(self, group):
+        if not self._managed:
+            return self._routes.get(group, {})
+        state = self._groups.get(group)
+        if state is None:
+            return {}
+        return state.live_memberships()
+
+    def offer_record(self, group, source, record_id, body):
+        """Offer one large record to the receivers currently matching source.
+
+        Returns ``accepted`` (first round sent, destinations frozen),
+        ``no_receivers`` (no matching endpoint) or ``busy`` (a matched
+        endpoint already holds an unacknowledged record, or the relay already
+        holds 32 open records). Rejections send nothing and consume no id.
+        """
+        group = _group(group)
+        source = _source(source)
+        if type(record_id) is not int or not 1 <= record_id <= RECORD_MAX_ID:
+            raise ValueError('record_id must be a positive unsigned 64-bit int')
+        if record_id <= self._largest_record_id:
+            raise ValueError('record_id must exceed the largest accepted id')
+        if not isinstance(body, bytes) or \
+                not RECORD_MIN_BODY <= len(body) <= RECORD_MAX_BODY:
+            raise ValueError(
+                'record body must be %d-%d bytes'
+                % (RECORD_MIN_BODY, RECORD_MAX_BODY))
+        if self._sender.fileno() < 0:
+            raise ValueError('relay is closed')
+
+        receivers = [
+            receiver for receiver, (mode, sources)
+            in sorted(self._live_memberships(group).items())
+            if _allowed(mode, sources, source)
+        ]
+        if not receivers:
+            return 'no_receivers'
+        if len(receivers) > RECORD_MAX_ENDPOINTS:
+            raise ValueError('a record may target at most %d endpoints'
+                             % RECORD_MAX_ENDPOINTS)
+        if any(receiver in self._endpoint_holds for receiver in receivers):
+            return 'busy'
+        if len(self._records) >= RECORD_MAX_OPEN:
+            return 'busy'
+
+        record = _Record(body)
+        for receiver in receivers:
+            record.deliveries[receiver] = _RecordDelivery(
+                record.total, record.budget)
+        self._records[record_id] = record
+        self._largest_record_id = record_id
+        for receiver in receivers:
+            self._endpoint_holds[receiver] = record_id
+            self._record_round(record_id, record, receiver,
+                               range(record.total))
+        return 'accepted'
+
+    def _record_emit(self, endpoint, record_id, index, total, chunk):
+        datagram = _record_frame(record_id, index, total, chunk)
+        if self._record_send is not None:
+            self._record_send(endpoint, datagram)
+        else:
+            self._sender.sendto(datagram, endpoint)
+
+    def _record_round(self, record_id, record, endpoint, indexes):
+        """Send one datagram per chunk index, charging the delivery budget."""
+        delivery = record.deliveries[endpoint]
+        body, total = record.body, record.total
+        for index in indexes:
+            if delivery.attempts_left <= 0:
+                break
+            start = index * RECORD_CHUNK_SIZE
+            self._record_emit(endpoint, record_id, index, total,
+                              body[start:start + RECORD_CHUNK_SIZE])
+            delivery.attempts_left -= 1
+
+    def ack_record(self, record_id, endpoint, feedback):
+        """Process one endpoint's trusted feedback for one record.
+
+        Returns ``confirmed`` (body complete; only this endpoint's hold is
+        released), ``pending`` (at most one repair round is sent) or
+        ``ignored`` (unknown/stale feedback; nothing is sent or released).
+        """
+        record = self._records.get(record_id)
+        if record is None:
+            return 'ignored'
+        delivery = record.deliveries.get(endpoint)
+        if delivery is None or delivery.confirmed or delivery.cancelled:
+            return 'ignored'
+        if feedback is None:
+            return 'ignored'
+        try:
+            iterator = iter(feedback)
+        except TypeError:
+            return 'ignored'
+        missing = tuple(sorted({
+            index for index in iterator
+            if type(index) is int and 0 <= index < delivery.total
+        }))
+        if not missing:
+            delivery.confirmed = True
+            del record.deliveries[endpoint]
+            if self._endpoint_holds.get(endpoint) == record_id:
+                del self._endpoint_holds[endpoint]
+            if not record.deliveries:
+                del self._records[record_id]
+            return 'confirmed'
+        if delivery.repair_done or delivery.attempts_left <= 0:
+            return 'pending'
+        delivery.repair_done = True
+        # Budget already covers the lost datagram itself; spend what remains,
+        # lowest missing indexes first, so any single loss repairs in one
+        # round within the ceil(len/1024)+1 datagram allowance.
+        self._record_round(record_id, record, endpoint, missing)
+        return 'pending'
+
+    def cancel_record(self, record_id):
+        """Abandon outstanding deliveries and release every remaining hold."""
+        record = self._records.get(record_id)
+        if record is None:
+            return
+        record.cancelled = True
+        for endpoint in list(record.deliveries):
+            if self._endpoint_holds.get(endpoint) == record_id:
+                del self._endpoint_holds[endpoint]
+        del self._records[record_id]

@@ -1,10 +1,16 @@
 import socket
 import unittest
 
-from multicast_relay import MulticastRelay
+from multicast_relay import (
+    MulticastRelay,
+    RecordReceiver,
+    _record_budget,
+    _record_chunks,
+)
 import ipaddress
 
 GROUP = '239.4.2.1'
+GROUP2 = '239.4.2.2'
 # Synthetic sources: documentation-range IPv4 unicast stand-ins for a..e.
 A, B, C, D, E = ('192.0.2.%d' % i for i in (1, 2, 3, 4, 5))
 GROUP_ADDR = ipaddress.IPv4Address(GROUP)
@@ -374,6 +380,433 @@ class ManagedRelayTests(unittest.TestCase):
         self.assertEqual(len(first), 1)
         self.assertEqual(second, ())
         self.assertEqual(listener.recv(64), b'once')
+
+
+class _DropSender:
+    """record_send shim: real loopback sends with scripted frame drops."""
+
+    def __init__(self, sock, drops=()):
+        self._sock = sock
+        # set((endpoint, record_id, index)) to swallow
+        self.drops = set(drops)
+        self.sent = []
+
+    def __call__(self, endpoint, datagram):
+        parsed = datagram[4:14]
+        rid, index, _total = (int.from_bytes(parsed[0:8], 'big'),
+                              parsed[8], parsed[9])
+        self.sent.append((endpoint, rid, index, len(datagram)))
+        if (endpoint, rid, index) in self.drops:
+            self.drops.discard((endpoint, rid, index))
+            return
+        self._sock.sendto(datagram, endpoint)
+
+
+class _CountingSender:
+    def __init__(self, sock=None):
+        self._sock = sock
+        self.sent = []
+
+    def __call__(self, endpoint, datagram):
+        rid = int.from_bytes(datagram[4:12], 'big')
+        self.sent.append((endpoint, rid, datagram[12], len(datagram)))
+        if self._sock is not None:
+            self._sock.sendto(datagram, endpoint)
+
+
+def _body(record_id, size):
+    return bytes((record_id * 7 + i) % 256 for i in range(size))
+
+
+def _drain(sock):
+    sock.setblocking(False)
+    packets = []
+    try:
+        while True:
+            packets.append(sock.recv(4096))
+    except BlockingIOError:
+        pass
+    return packets
+
+
+class RecordDeliveryTests(unittest.TestCase):
+    def listener(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        sock.bind(('127.0.0.1', 0))
+        sock.settimeout(1)
+        return sock
+
+    def test_full_record_lifecycle_with_loss_and_membership_change(self):
+        r1, r2 = self.listener(), self.listener()
+        e1, e2 = r1.getsockname(), r2.getsockname()
+        sender = _DropSender(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        self.addCleanup(sender._sock.close)
+        body10 = _body(10, 3071)
+        total = _record_chunks(body10)
+        self.assertEqual(total, 3)
+        self.assertEqual(_record_budget(body10), 4)
+        # Different positions lost at the two endpoints.
+        sender.drops = {(e1, 10, 0), (e2, 10, 2)}
+
+        with MulticastRelay(record_send=sender) as relay:
+            relay.subscribe(GROUP, e1, 'include', [A])
+            relay.subscribe(GROUP, e2, 'include', [A])
+            relay.subscribe(GROUP2, e1, 'include', [A])
+            relay.subscribe(GROUP2, e2, 'include', [A])
+
+            self.assertEqual(
+                relay.offer_record(GROUP, A, 10, body10), 'accepted')
+            recv1, recv2 = RecordReceiver(e1), RecordReceiver(e2)
+            for packet in _drain(r1):
+                recv1.feed(packet)
+            for packet in _drain(r2):
+                recv2.feed(packet)
+            # One frame each was lost: nothing complete yet.
+            self.assertIsNone(recv1.take(10))
+            self.assertIsNone(recv2.take(10))
+            self.assertEqual(relay.ack_record(10, e1, recv1.feedback(10)),
+                             'pending')
+            # r2 leaves the original group before its repair round.
+            relay.leave(GROUP, e2)
+            self.assertEqual(relay.ack_record(10, e2, recv2.feedback(10)),
+                             'pending')
+
+            for packet in _drain(r1):
+                recv1.feed(packet)
+            for packet in _drain(r2):
+                recv2.feed(packet)
+            # Each endpoint stays within its own four-datagram budget.
+            for endpoint in (e1, e2):
+                attempts = [s for s in sender.sent
+                           if s[0] == endpoint and s[1] == 10]
+                self.assertLessEqual(len(attempts), 4)
+                self.assertTrue(all(size <= 1088 for *_, size in attempts))
+            self.assertEqual(recv1.take(10), body10)
+            self.assertEqual(recv2.take(10), body10)
+            # The body is handed out exactly once.
+            self.assertIsNone(recv1.take(10))
+            self.assertIsNone(recv2.take(10))
+            # Feedback after take still reports complete.
+            self.assertEqual(recv1.feedback(10), ())
+            self.assertEqual(recv2.feedback(10), ())
+
+            # Only r1 confirms; r2 still owes record 10.
+            self.assertEqual(
+                relay.ack_record(10, e1, recv1.feedback(10)), 'confirmed')
+
+            # The other group still selects both endpoints: r2's hold makes
+            # the next offer busy, and no frame may reach either endpoint.
+            before = len(sender.sent)
+            self.assertEqual(
+                relay.offer_record(GROUP2, A, 11, _body(11, 2048)), 'busy')
+            self.assertEqual(len(sender.sent), before)
+            self.assertEqual(_drain(r1), [])
+            self.assertEqual(_drain(r2), [])
+
+            # Reusing id 11 on the original group now matches r1 alone (r2
+            # left); it is accepted and only r1 receives frames.
+            body11 = _body(11, 2048)
+            self.assertEqual(
+                relay.offer_record(GROUP, A, 11, body11), 'accepted')
+            rid11_targets = {s[0] for s in sender.sent if s[1] == 11}
+            self.assertEqual(rid11_targets, {e1})
+            recv1b = RecordReceiver(e1)
+            for packet in _drain(r1):
+                recv1b.feed(packet)
+            self.assertEqual(recv1b.take(11), body11)
+
+            # Mis-delivered or stale feedback cannot release either hold.
+            # r2's record-10 delivery must not be settled by a foreign ack:
+            # feed it record-11 feedback (r2 is not a destination of 11),
+            # and re-send r1's already-confirmed record-10 ack.
+            self.assertEqual(
+                relay.ack_record(11, e2, ()), 'ignored')
+            self.assertEqual(
+                relay.ack_record(10, e1, ()), 'ignored')
+            # r2 still holds record 10; GROUP2 remains blocked.
+            self.assertEqual(
+                relay.offer_record(GROUP2, A, 12, _body(12, 1025)), 'busy')
+            # Re-sending r1's confirmation for record 10 after accepting 11
+            # changes nothing about r1's current hold (record 11).
+            self.assertEqual(
+                relay.ack_record(10, e1, recv1.feedback(10)), 'ignored')
+            self.assertEqual(
+                relay.offer_record(GROUP2, A, 12, _body(12, 1025)), 'busy')
+
+            # Settle every debt: r2 completes record 10, r1 confirms 11.
+            self.assertEqual(
+                relay.ack_record(10, e2, recv2.feedback(10)), 'confirmed')
+            self.assertEqual(
+                relay.ack_record(11, e1, recv1b.feedback(11)), 'confirmed')
+            self.assertEqual(relay._endpoint_holds, {})
+
+            body12 = _body(12, 1500)
+            self.assertEqual(
+                relay.offer_record(GROUP2, A, 12, body12), 'accepted')
+            targets = {s[0] for s in sender.sent if s[1] == 12}
+            self.assertEqual(targets, {e1, e2})
+            for sock, endpoint in ((r1, e1), (r2, e2)):
+                receiver = RecordReceiver(endpoint)
+                for packet in _drain(sock):
+                    receiver.feed(packet)
+                self.assertEqual(receiver.take(12), body12)
+                self.assertEqual(
+                    relay.ack_record(12, endpoint, receiver.feedback(12)),
+                    'confirmed')
+
+            # Legacy forwarding still delivers raw bytes on the same sockets.
+            self.assertEqual(
+                len(relay.forward(GROUP, A, b'short legacy datagram')), 1)
+            self.assertEqual(r1.recv(128), b'short legacy datagram')
+            self.assertEqual(_drain(r2), [])
+
+    def test_budget_repairs_any_single_loss_with_two_rounds(self):
+        listener = self.listener()
+        endpoint = listener.getsockname()
+        for lost in range(3):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.addCleanup(sock.close)
+            sender = _DropSender(sock, {(endpoint, 20, lost)})
+            with MulticastRelay(record_send=sender) as relay:
+                relay.subscribe(GROUP, endpoint, 'include', [A])
+                body = _body(20, 3071)
+                self.assertEqual(relay.offer_record(GROUP, A, 20, body),
+                                 'accepted')
+                receiver = RecordReceiver(endpoint)
+                for packet in _drain(listener):
+                    receiver.feed(packet)
+                self.assertIsNone(receiver.take(20))
+                self.assertEqual(
+                    relay.ack_record(20, endpoint, receiver.feedback(20)),
+                    'pending')
+                for packet in _drain(listener):
+                    receiver.feed(packet)
+                self.assertEqual(receiver.take(20), body)
+                self.assertEqual(
+                    relay.ack_record(20, endpoint, receiver.feedback(20)),
+                    'confirmed')
+                attempts = [s for s in sender.sent if s[1] == 20]
+                self.assertEqual(len(attempts), 4)
+
+    def test_only_one_repair_round_even_when_repair_is_lost(self):
+        listener = self.listener()
+        endpoint = listener.getsockname()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        sender = _DropSender(sock)
+        with MulticastRelay(record_send=sender) as relay:
+            relay.subscribe(GROUP, endpoint, 'include', [A])
+            body = _body(30, 3071)
+            self.assertEqual(relay.offer_record(GROUP, A, 30, body),
+                             'accepted')
+            receiver = RecordReceiver(endpoint)
+            for packet in _drain(listener):
+                receiver.feed(packet)
+            # Lose chunk 1 initially, then lose its repair datagram too.
+            sender.drops.add((endpoint, 30, 1))
+            self.assertEqual(
+                relay.ack_record(30, endpoint, (1,)), 'pending')
+            repair_attempts = len(sender.sent)
+            self.assertEqual(
+                relay.ack_record(30, endpoint, (1,)), 'pending')
+            # No further datagram: the single repair round was already used.
+            self.assertEqual(len(sender.sent), repair_attempts)
+            self.assertLessEqual(
+                len([s for s in sender.sent if s[1] == 30]), 4)
+
+    def test_no_receivers_sends_nothing_and_keeps_id_free(self):
+        listener = self.listener()
+        endpoint = listener.getsockname()
+        sender = _CountingSender()
+        with MulticastRelay(record_send=sender) as relay:
+            relay.subscribe(GROUP, endpoint, 'include', [A])
+            self.assertEqual(
+                relay.offer_record(GROUP, B, 40, _body(40, 1025)),
+                'no_receivers')
+            self.assertEqual(sender.sent, [])
+            # Rejected attempt consumed no id: 40 is still acceptable.
+            self.assertEqual(
+                relay.offer_record(GROUP, A, 40, _body(40, 1025)),
+                'accepted')
+
+    def test_endpoint_hold_is_cross_group(self):
+        listener = self.listener()
+        endpoint = listener.getsockname()
+        sender = _CountingSender()
+        with MulticastRelay(record_send=sender) as relay:
+            relay.subscribe(GROUP, endpoint, 'include', [A])
+            relay.subscribe(GROUP2, endpoint, 'include', [A])
+            self.assertEqual(
+                relay.offer_record(GROUP, A, 50, _body(50, 1025)),
+                'accepted')
+            self.assertEqual(
+                relay.offer_record(GROUP2, A, 51, _body(51, 1025)), 'busy')
+
+    def test_cancel_releases_holds_and_is_idempotent(self):
+        r1, r2 = self.listener(), self.listener()
+        e1, e2 = r1.getsockname(), r2.getsockname()
+        sender = _CountingSender()
+        with MulticastRelay(record_send=sender) as relay:
+            relay.subscribe(GROUP, e1, 'include', [A])
+            relay.subscribe(GROUP, e2, 'include', [A])
+            self.assertEqual(
+                relay.offer_record(GROUP, A, 60, _body(60, 1025)),
+                'accepted')
+            relay.cancel_record(60)
+            relay.cancel_record(60)
+            # Feedback after cancellation is ignored and sends nothing.
+            before = len(sender.sent)
+            self.assertEqual(relay.ack_record(60, e1, ()), 'ignored')
+            self.assertEqual(len(sender.sent), before)
+            self.assertEqual(relay._endpoint_holds, {})
+            self.assertEqual(
+                relay.offer_record(GROUP, A, 61, _body(61, 1025)),
+                'accepted')
+
+    def test_open_record_cap_is_32(self):
+        sender = _CountingSender()
+        with MulticastRelay(record_send=sender) as relay:
+            for i in range(32):
+                group = '239.6.0.%d' % (i + 1)
+                endpoint = ('127.0.0.1', 12000 + i)
+                relay.subscribe(group, endpoint, 'include', [A])
+                self.assertEqual(
+                    relay.offer_record(group, A, 70 + i, _body(i, 1025)),
+                    'accepted')
+            endpoint = ('127.0.0.1', 13000)
+            relay.subscribe(GROUP, endpoint, 'include', [A])
+            self.assertEqual(
+                relay.offer_record(GROUP, A, 200, _body(200, 1025)), 'busy')
+            relay.cancel_record(76)
+            self.assertEqual(
+                relay.offer_record(GROUP, A, 200, _body(200, 1025)),
+                'accepted')
+
+    def test_more_than_eight_receivers_raises(self):
+        sender = _CountingSender()
+        with MulticastRelay(record_send=sender) as relay:
+            for i in range(9):
+                relay.subscribe(GROUP, ('127.0.0.1', 14000 + i),
+                                'include', [A])
+            with self.assertRaises(ValueError):
+                relay.offer_record(GROUP, A, 80, _body(80, 1025))
+            self.assertEqual(sender.sent, [])
+
+    def test_invalid_offer_arguments(self):
+        listener = self.listener()
+        endpoint = listener.getsockname()
+        with MulticastRelay() as relay:
+            relay.subscribe(GROUP, endpoint, 'include', [A])
+            for bad_id in (0, -1, 2 ** 64, 1.5, '10', True):
+                with self.assertRaises(ValueError):
+                    relay.offer_record(GROUP, A, bad_id, _body(1, 1025))
+            with self.assertRaises(ValueError):
+                relay.offer_record(GROUP, A, 10, b'x' * 1024)
+            with self.assertRaises(ValueError):
+                relay.offer_record(GROUP, A, 10, b'x' * 32769)
+            with self.assertRaises(ValueError):
+                relay.offer_record(GROUP, A, 10, bytearray(1025))
+            with self.assertRaises(ValueError):
+                relay.offer_record('127.0.0.1', A, 10, _body(10, 1025))
+            with self.assertRaises(ValueError):
+                relay.offer_record(GROUP, '224.0.0.1', 10, _body(10, 1025))
+            self.assertEqual(
+                relay.offer_record(GROUP, A, 10, _body(10, 1025)),
+                'accepted')
+            for bad_id in (10, 9, 1):
+                with self.assertRaises(ValueError):
+                    relay.offer_record(GROUP, A, bad_id, _body(bad_id, 1025))
+
+    def test_ack_ignored_for_unknown_record_or_endpoint(self):
+        listener = self.listener()
+        endpoint = listener.getsockname()
+        other = ('127.0.0.1', 15000)
+        with MulticastRelay() as relay:
+            relay.subscribe(GROUP, endpoint, 'include', [A])
+            relay.offer_record(GROUP, A, 90, _body(90, 1025))
+            self.assertEqual(relay.ack_record(91, endpoint, ()), 'ignored')
+            self.assertEqual(relay.ack_record(90, other, ()), 'ignored')
+            self.assertEqual(relay.ack_record(90, endpoint, None),
+                             'ignored')
+            # Non-iterable feedback is ignored, not a TypeError, and the hold
+            # stays in place.
+            self.assertEqual(relay.ack_record(90, endpoint, 7), 'ignored')
+            # Holds untouched: a second offer to the same endpoint is busy.
+            self.assertEqual(
+                relay.offer_record(GROUP, A, 91, _body(91, 1025)), 'busy')
+
+    def test_default_sender_uses_real_loopback_socket(self):
+        listener = self.listener()
+        endpoint = listener.getsockname()
+        with MulticastRelay() as relay:
+            relay.subscribe(GROUP, endpoint, 'include', [A])
+            body = _body(95, 1280)
+            self.assertEqual(relay.offer_record(GROUP, A, 95, body),
+                             'accepted')
+            receiver = RecordReceiver(endpoint)
+            for packet in _drain(listener):
+                receiver.feed(packet)
+            self.assertEqual(receiver.take(95), body)
+
+    def test_managed_relay_offers_against_live_memberships(self):
+        listener = self.listener()
+        endpoint = listener.getsockname()
+        upstream = ScriptedUpstream(auto_accept=True)
+        relay = MulticastRelay(upstream)
+        upstream.relay = relay
+        self.addCleanup(relay.close)
+        self.assertEqual(
+            relay.replace_group(GROUP, {endpoint: ('include', [A])}),
+            'applied')
+        self.assertEqual(
+            relay.offer_record(GROUP, B, 100, _body(100, 1025)),
+            'no_receivers')
+        self.assertEqual(
+            relay.offer_record(GROUP, A, 100, _body(100, 1025)),
+            'accepted')
+        # Destinations freeze at acceptance: leaving the group still leaves
+        # the outstanding delivery in place until acknowledged or cancelled.
+        relay.replace_group(GROUP, {})
+        self.assertEqual(
+            relay.offer_record(GROUP, A, 101, _body(101, 1025)),
+            'no_receivers')
+        relay.cancel_record(100)
+
+
+class RecordReceiverTests(unittest.TestCase):
+    def _frame(self, rid, index, total, chunk):
+        import struct
+        return struct.pack('!4sQBB', b'MCR1', rid, index, total) + chunk
+
+    def test_out_of_order_duplicate_and_legacy_datagrams(self):
+        receiver = RecordReceiver(('127.0.0.1', 1))
+        chunks = [bytes((i,)) * 1024 for i in range(3)]
+        chunks[-1] = chunks[-1][:1023]
+        receiver.feed(b'plain legacy payload')
+        receiver.feed(self._frame(5, 2, 3, chunks[2]))
+        receiver.feed(self._frame(5, 0, 3, chunks[0]))
+        self.assertIsNone(receiver.take(5))
+        receiver.feed(self._frame(5, 0, 3, chunks[0]))  # duplicate
+        receiver.feed(self._frame(5, 1, 3, chunks[1]))
+        body = b''.join(chunks)
+        self.assertEqual(receiver.take(5), body)
+        self.assertIsNone(receiver.take(5))
+        self.assertEqual(receiver.feedback(5), ())
+        self.assertIsNone(receiver.feedback(6))
+
+    def test_new_record_replaces_buffered_one(self):
+        receiver = RecordReceiver(('127.0.0.1', 1))
+        receiver.feed(self._frame(1, 0, 2, b'a' * 1024))
+        receiver.feed(self._frame(2, 0, 2, b'b' * 1024))
+        receiver.feed(self._frame(2, 1, 2, b'c' * 500))
+        self.assertEqual(receiver.take(2), b'b' * 1024 + b'c' * 500)
+        self.assertIsNone(receiver.take(1))
+
+    def test_feedback_lists_missing_indexes(self):
+        receiver = RecordReceiver(('127.0.0.1', 1))
+        receiver.feed(self._frame(3, 1, 3, b'x' * 1024))
+        self.assertEqual(receiver.feedback(3), (0, 2))
 
 
 if __name__ == '__main__':
